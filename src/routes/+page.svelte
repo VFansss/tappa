@@ -11,6 +11,9 @@
 
   const directions: Direction[] = ['outbound', 'return'];
   const dateFormat = new Intl.DateTimeFormat('it', { day: 'numeric', month: 'short', year: 'numeric' });
+  type InstallPrompt = Event & {
+    prompt(): Promise<{ outcome: 'accepted' | 'dismissed' }>;
+  };
   let data = $state<SavedData>({ trips: [], entries: [], session: null });
   let selected = $state('');
   let trip = $derived(data.trips.find((item) => item.id === (data.session?.tripId ?? selected)));
@@ -21,8 +24,12 @@
   let metrics = $derived(route ? routeMetrics(route.line) : undefined);
   let next = $derived(route?.milestones.find((item) => item.fraction > (data.session?.progress ?? 0)));
   let percentage = $derived(Math.floor((data.session?.progress ?? 0) * 100));
-  let panel = $state<'trips' | 'new' | 'milestones' | 'diary' | 'finish' | null>('trips');
+  let panel = $state<'trips' | 'new' | 'milestones' | 'diary' | 'finish' | 'install' | null>(null);
   let ready = $state(false);
+  let installed = $state(true);
+  let online = $state(true);
+  let installPrompt: InstallPrompt | undefined;
+  let ios = $state(false);
   let paused = $state(false);
   let breathingIn = $state(true);
   let position = $state<Point | null>(null);
@@ -46,7 +53,7 @@
   let via = $state<Point>();
   let editingRoute = $state(false);
   let preview = $state<Route>();
-  let picking = $state<'start' | 'end' | 'via' | 'milestone' | null>(null);
+  let picking = $state<'start' | 'end' | 'via' | 'milestone' | 'position' | null>(null);
   let milestoneName = $state('');
   let milestonePoint = $state<Point>();
   let rating = $state<number | null>(null);
@@ -72,6 +79,25 @@
 
   onMount(() => {
     let active = true;
+    const standalone = matchMedia('(display-mode: standalone)');
+    const updateInstallState = () => {
+      installed = standalone.matches || (navigator as Navigator & { standalone?: boolean }).standalone === true;
+    };
+    const onPrompt = (event: Event) => {
+      event.preventDefault();
+      installPrompt = event as InstallPrompt;
+    };
+    const onInstalled = () => {
+      installed = true;
+      installPrompt = undefined;
+      if (panel === 'install') openPanel(null);
+    };
+    ios = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+      (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+    updateInstallState();
+    standalone.addEventListener('change', updateInstallState);
+    window.addEventListener('beforeinstallprompt', onPrompt);
+    window.addEventListener('appinstalled', onInstalled);
     storage.read().then((saved) => {
       if (!active) return;
       data = saved;
@@ -81,16 +107,38 @@
       if (current) chooseTrip(current);
       if (saved.session && current?.id === saved.session.tripId) {
         lastSavedProgress = saved.session.progress;
+        if (saved.session.manualPoint) {
+          position = saved.session.manualPoint;
+          tracking = 'Posizione impostata a mano';
+        }
         panel = null;
         following = true;
-        watchPosition();
+        if (!saved.session.manualPoint) watchPosition();
       }
     }).catch(() => message = 'Lo spazio locale non è disponibile. Riapri Tappa per riprovare.');
     return () => {
       active = false;
       stopPosition();
+      standalone.removeEventListener('change', updateInstallState);
+      window.removeEventListener('beforeinstallprompt', onPrompt);
+      window.removeEventListener('appinstalled', onInstalled);
     };
   });
+
+  async function installApp() {
+    if (!installPrompt) {
+      openPanel('install');
+      return;
+    }
+    const prompt = installPrompt;
+    installPrompt = undefined;
+    try {
+      const { outcome } = await prompt.prompt();
+      if (outcome === 'accepted') installed = true;
+    } catch {
+      openPanel('install');
+    }
+  }
 
   $effect(() => {
     installedMap = false;
@@ -162,11 +210,31 @@
     picking = target;
     panel = null;
     message = '';
+    if (target === 'position') {
+      following = false;
+      camera++;
+    }
   }
 
   function onPick(point: Point) {
     if (!picking) return;
-    if (picking === 'milestone') {
+    if (picking === 'position') {
+      if (!data.session || !metrics) return;
+      const match = locate(metrics, point);
+      if (match.distance > 1800) {
+        message = 'Tocca più vicino alla linea del tragitto.';
+        return;
+      }
+      const fraction = match.fraction >= 0.999 ? 1 : match.fraction;
+      data.session.progress = fraction;
+      data.session.manualPoint = match.point;
+      lastSavedProgress = fraction;
+      position = match.point;
+      tracking = 'Posizione impostata a mano';
+      stopPosition();
+      following = true;
+      void persist().catch(() => {});
+    } else if (picking === 'milestone') {
       if (!metrics || locate(metrics, point).distance > 1200) {
         message = 'Scegli un punto vicino alla linea del tragitto.';
         return;
@@ -287,6 +355,14 @@
     clearTimeout(positionTimer);
   }
 
+  function resumeGps() {
+    if (!data.session) return;
+    delete data.session.manualPoint;
+    tracking = 'In attesa della posizione';
+    void persist().catch(() => {});
+    watchPosition();
+  }
+
   function watchPosition() {
     stopPosition();
     if (!navigator.geolocation) {
@@ -295,10 +371,12 @@
     }
     watch = navigator.geolocation.watchPosition(({ coords, timestamp }) => {
       if (!data.session || !metrics || Date.now() - timestamp > 20000 || coords.accuracy > 150) return;
-      position = [coords.longitude, coords.latitude];
+      if (picking === 'position') return;
+      const fix: Point = [coords.longitude, coords.latitude];
+      const match = locate(metrics, fix, data.session.progress);
+      position = fix;
       clearTimeout(positionTimer);
       positionTimer = setTimeout(() => tracking = 'Ultima posizione disponibile', 30000);
-      const match = locate(metrics, position, data.session.progress);
       if (match.distance > Math.max(75, coords.accuracy)) {
         tracking = 'Fuori dal tragitto';
         return;
@@ -307,14 +385,17 @@
       const fraction = Math.min(1, match.fraction >= 0.999 ? 1 : match.fraction);
       if (fraction > data.session.progress) {
         data.session.progress = fraction;
-        if (Math.floor(fraction * 100) > Math.floor(lastSavedProgress * 100) ||
-          fraction - lastSavedProgress >= 0.001) {
-          lastSavedProgress = fraction;
-          void persist().catch(() => {});
-        }
+      }
+      const progress = data.session.progress;
+      if (Math.floor(progress * 100) > Math.floor(lastSavedProgress * 100) ||
+        progress - lastSavedProgress >= 0.001) {
+        lastSavedProgress = progress;
+        void persist().catch(() => {});
       }
     }, ({ code }) => {
-      tracking = code === 1 ? 'Posizione non condivisa' : 'Ultima posizione disponibile';
+      if (!data.session?.manualPoint) {
+        tracking = code === 1 ? 'Posizione non condivisa' : 'Ultima posizione disponibile';
+      }
     }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 });
   }
 
@@ -342,7 +423,7 @@
       camera++;
     } catch {
       data = previous;
-      watchPosition();
+      if (!data.session?.manualPoint) watchPosition();
     } finally {
       busy = false;
     }
@@ -390,6 +471,8 @@
   }
 </script>
 
+<svelte:window bind:online />
+
 <svelte:head>
   <title>Tappa</title>
   <meta name="description" content="I tuoi tragitti, una tappa alla volta." />
@@ -402,13 +485,16 @@
 <main>
   <header class="top">
     <div class="brand"><span class="brand-mark" aria-hidden="true">⌁</span><h1>Tappa</h1></div>
-    <button class="pause-button" onclick={() => paused = true}>Pausa</button>
+    <div class="top-actions">
+      {#if !installed}<button onclick={installApp}>Installa</button>{/if}
+      <button onclick={() => paused = true}>Pausa</button>
+    </div>
   </header>
 
   <section class="map-area" aria-label="Viaggio">
     <TripMap line={mapLine} markers={mapMarkers} {position}
       follow={following && !!data.session} cameraKey={camera}
-      zoom={installedMap ? (trip?.offline?.zoom ?? 13) : 18}
+      offlineZoom={!online && installedMap ? trip?.offline?.zoom : undefined}
       picking={!!picking} onpick={onPick} onmove={() => following = false}
       onfallback={() => mapFallback = true} />
 
@@ -418,8 +504,12 @@
         <progress value={percentage} max="100" aria-label="Avanzamento del viaggio"></progress>
         <div class="progress-foot"><span>{next ? `Prossima tappa · ${next.name}` : percentage === 100 ? 'Arrivo raggiunto' : 'Verso l’arrivo'}</span><span>{tracking}</span></div>
       </div>
-      {#if !panel && position}
-        <button class="recenter" onclick={() => following = true}>Ricentra</button>
+      {#if !panel && !picking}
+        <div class="map-actions">
+          {#if position}<button onclick={() => following = true}>Ricentra</button>{/if}
+          <button onclick={() => selectPoint('position')}>Imposta posizione</button>
+          {#if data.session.manualPoint}<button onclick={resumeGps}>Riattiva GPS</button>{/if}
+        </div>
       {/if}
     {:else if picking}
       <div class="pick-banner">
@@ -431,13 +521,32 @@
     {#if mapFallback && !panel && !picking && !data.session}
       <div class="map-status">Mappa di sfondo non disponibile</div>
     {/if}
-    {#if picking && message}<div class="map-status" role="status">{message}</div>{/if}
+    {#if picking === 'position'}
+      <div class="position-pick">
+        <div role="status">{message || 'Tocca il punto del tragitto in cui ti trovi'}</div>
+        <button onclick={() => { openPanel(null); following = true; }}>Annulla</button>
+      </div>
+    {:else if picking && message}<div class="map-status" role="status">{message}</div>{/if}
+
+    {#if ready && !panel && !picking && !data.session}
+      <div class="quick-start">
+        {#if trip}
+          <button class="quick-trip" onclick={() => openPanel('trips')} aria-label={`Scegli tragitto o direzione. ${title(trip, direction)}`}>
+            <strong>{title(trip, direction)}</strong>
+            <span aria-hidden="true">⌄</span>
+          </button>
+          <button class="primary" onclick={startTrip}>Avvia</button>
+        {:else}
+          <button class="primary" onclick={makeTrip}>＋ Nuovo tragitto</button>
+        {/if}
+      </div>
+    {/if}
 
     {#if panel}
       <section class="sheet" aria-label={panel === 'diary' ? 'Diario' : 'Comandi viaggio'}>
         <div class="sheet-inner">
           <div class="sheet-title">
-            <h2>{panel === 'trips' ? 'I tuoi tragitti' : panel === 'new' ? (editingRoute ? 'Modifica percorso' : 'Nuovo tragitto') : panel === 'milestones' ? 'Tappe' : panel === 'diary' ? 'Diario di bordo' : 'Com’è andata?'}</h2>
+            <h2>{panel === 'trips' ? 'I tuoi tragitti' : panel === 'new' ? (editingRoute ? 'Modifica percorso' : 'Nuovo tragitto') : panel === 'milestones' ? 'Tappe' : panel === 'diary' ? 'Diario di bordo' : panel === 'install' ? 'Installa Tappa' : 'Com’è andata?'}</h2>
             <button class="close" aria-label="Chiudi pannello" disabled={busy} onclick={() => {
               if (panel === 'new') editingRoute = false;
               openPanel(null);
@@ -521,6 +630,12 @@
             <label class="field">Nota<textarea rows="2" maxlength="300" bind:value={note} placeholder="Un pensiero da ritrovare la prossima volta"></textarea></label>
             <button class="primary wide" disabled={busy} onclick={() => finishTrip(true)}>Salva nel diario</button>
             <button class="wide" disabled={busy} onclick={() => finishTrip(false)}>Termina senza salvare</button>
+          {:else if panel === 'install'}
+            {#if ios}
+              <p>Apri il menu <strong>Condividi</strong> del browser, tocca <strong>Aggiungi alla schermata Home</strong> e conferma.</p>
+            {:else}
+              <p>Nel menu del browser cerca <strong>Installa app</strong> o <strong>Aggiungi alla schermata Home</strong>.</p>
+            {/if}
           {:else if panel === 'diary'}
             <label class="field">Tragitto
               <select bind:value={diaryTrip}>
@@ -547,7 +662,7 @@
 
   <nav aria-label="Navigazione">
     {#if data.session}
-      <button onclick={() => { openPanel(null); following = true; watchPosition(); }}>Viaggio</button>
+      <button onclick={() => { openPanel(null); following = true; }}>Viaggio</button>
       <button onclick={() => openPanel('diary')}>Diario</button>
       <button onclick={finish}>Concludi</button>
     {:else}
@@ -581,6 +696,7 @@
   button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible, .file-button:focus-within { outline: 2px solid #477361; outline-offset: 3px; }
   .top, nav { display: flex; align-items: center; justify-content: space-between; gap: .75rem; background: #f8f6ef; padding: .55rem clamp(.8rem, 3vw, 2rem); }
   .top { padding-top: max(.55rem, env(safe-area-inset-top)); }
+  .top-actions { display: flex; gap: .4rem; }
   .brand { display: flex; align-items: center; gap: .55rem; }
   .brand-mark { width: 36px; aspect-ratio: 1; background: #dce8d7; color: #37594c; border-radius: .85rem; display: grid; place-items: center; font-size: 1.7rem; }
   nav { padding-bottom: max(.55rem, env(safe-area-inset-bottom)); justify-content: center; }
@@ -599,8 +715,14 @@
   .pick-banner { display: grid; gap: .3rem; }
   .pick-banner button { justify-self: start; }
   .map-status { top: auto; bottom: 1.5rem; }
-  .recenter { position: absolute; right: .7rem; bottom: 2.25rem; background: #fffdf6; box-shadow: 0 2px 8px #233a3221; }
-  .sheet { position: absolute; bottom: 1.55rem; left: .65rem; width: min(calc(100% - 1.3rem), 31rem); max-height: min(74%, 35rem); overflow: auto; overscroll-behavior: contain; background: #fffdf6; border: 1px solid #e6e9df; border-radius: 1.15rem; box-shadow: 0 5px 25px #233a3225; }
+  .map-actions { position: absolute; right: .65rem; left: .65rem; bottom: 2.15rem; display: flex; gap: .35rem; justify-content: flex-end; flex-wrap: wrap; }
+  .map-actions button { background: #fffdf6; box-shadow: 0 2px 8px #233a3221; font-size: .88rem; }
+  .quick-start, .position-pick { position: absolute; bottom: 1.85rem; left: .65rem; width: min(calc(100% - 1.3rem), 31rem); display: flex; gap: .35rem; padding: .35rem; align-items: center; border-radius: 1rem; background: #fffdf6; box-shadow: 0 3px 14px #233a3221; }
+  .quick-start > :only-child { flex: 1; }
+  .quick-trip { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: .4rem; background: transparent; text-align: left; }
+  .quick-trip strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .position-pick { justify-content: space-between; padding-left: .75rem; font-size: .9rem; }
+  .sheet { position: absolute; bottom: 1.55rem; left: .65rem; width: min(calc(100% - 1.3rem), 31rem); max-height: min(62%, 35rem); overflow: auto; overscroll-behavior: contain; background: #fffdf6; border: 1px solid #e6e9df; border-radius: 1.15rem; box-shadow: 0 5px 25px #233a3225; }
   .sheet-inner { display: grid; gap: .65rem; padding: .75rem .85rem; }
   .sheet-title, .row, .items li { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
   .sheet-title, .items li { justify-content: space-between; }
@@ -631,5 +753,5 @@
   .breath-circle { width: clamp(8rem, 45vw, 13rem); aspect-ratio: 1; border-radius: 50%; background: #bed4bd; transform: scale(.64); transition: transform 6s ease-in-out; }
   .breath-circle.breathing-in { transform: scale(1); transition-duration: 4s; }
   @media (prefers-reduced-motion: reduce) { .breath-circle { transition: none; } }
-  @media (min-width: 720px) { .sheet { left: 1rem; bottom: 1rem; } .sheet-inner { padding: 1rem; } }
+  @media (min-width: 720px) { .sheet { left: 1rem; bottom: 1rem; max-height: min(74%, 35rem); } .sheet-inner { padding: 1rem; } }
 </style>

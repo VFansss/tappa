@@ -7,13 +7,13 @@
   import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
   import 'maplibre-gl/dist/maplibre-gl.css';
 
-  let { line, markers, position, follow, cameraKey, zoom, picking, onpick, onmove, onfallback }: {
+  let { line, markers, position, follow, cameraKey, offlineZoom, picking, onpick, onmove, onfallback }: {
     line: Point[];
     markers: { point: Point; label: string; done?: boolean }[];
     position: Point | null;
     follow: boolean;
     cameraKey: string | number;
-    zoom: number;
+    offlineZoom: number | undefined;
     picking: boolean;
     onpick: (point: Point) => void;
     onmove: () => void;
@@ -22,12 +22,22 @@
 
   let container: HTMLDivElement;
   let map = $state.raw<LibreMap>();
+  let originalStyle = $state.raw<StyleSpecification>();
+  let sourceZoom: number | undefined;
+  let followingBefore = false;
   let ready = $state(false);
   let failed = $state(false);
   const plainStyle: StyleSpecification = {
     version: 8, sources: {},
     layers: [{ id: 'plain', type: 'background', paint: { 'background-color': '#e8ede1' } }]
   };
+
+  function withTileZoom(style: StyleSpecification, zoom: number | undefined): StyleSpecification {
+    const source = style.sources.openmaptiles;
+    return zoom !== undefined && source?.type === 'vector'
+      ? { ...style, sources: { ...style.sources, openmaptiles: { ...source, maxzoom: zoom } } }
+      : style;
+  }
 
   onMount(() => {
     let disposed = false;
@@ -45,8 +55,10 @@
           if (!disposed) onfallback();
         }
         if (disposed) return;
+        originalStyle = style;
+        sourceZoom = offlineZoom;
         const instance = new Map({
-          container, style, center: [12.93, 42.12], zoom: 8.4, maxZoom: zoom,
+          container, style: withTileZoom(style, sourceZoom), center: [12.93, 42.12], zoom: 8.4, maxZoom: 20,
           attributionControl: false, dragRotate: false,
           touchPitch: false, maxPitch: 0
         });
@@ -57,8 +69,8 @@
           customAttribution: 'Percorsi: FOSSGIS · <a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener">Correggi la mappa</a>'
         }), 'bottom-right');
         instance.on('click', (event) => onpick([event.lngLat.wrap().lng, event.lngLat.lat]));
-        instance.on('movestart', (event) => { if (event.originalEvent) onmove(); });
-        instance.on('load', () => {
+        instance.on('dragstart', () => onmove());
+        instance.on('style.load', () => {
           instance.addSource('trip', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
           instance.addLayer({ id: 'trip-outline', type: 'line', source: 'trip',
             filter: ['==', ['geometry-type'], 'LineString'],
@@ -97,8 +109,14 @@
   });
 
   $effect(() => {
+    if (!map || !originalStyle || offlineZoom === sourceZoom) return;
+    sourceZoom = offlineZoom;
+    ready = false;
+    map.setStyle(withTileZoom(originalStyle, sourceZoom), { diff: false });
+  });
+
+  $effect(() => {
     if (!map || !ready) return;
-    map.setMaxZoom(zoom);
     map.getCanvas().style.cursor = picking ? 'crosshair' : '';
     const data: FeatureCollection = { type: 'FeatureCollection', features: [] };
     if (line.length > 1) data.features.push({
@@ -129,13 +147,18 @@
   });
 
   $effect(() => {
-    if (!map || !ready || !follow || !position) return;
+    if (!map || !ready || !follow || !position) {
+      if (!follow) followingBefore = false;
+      return;
+    }
     const end = line.at(-1);
     const bearing = end ? Math.atan2(
       (end[0] - position[0]) * Math.cos(position[1] * Math.PI / 180),
       end[1] - position[1]
     ) * 180 / Math.PI : 0;
-    map.jumpTo({ center: position, zoom: Math.min(zoom, 12.5), bearing,
+    const zoom = followingBefore ? map.getZoom() : Math.max(14.5, map.getZoom());
+    followingBefore = true;
+    map.jumpTo({ center: position, zoom, bearing,
       padding: { top: 130, bottom: 20, left: 0, right: 0 } });
   });
 </script>

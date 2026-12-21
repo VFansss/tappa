@@ -11,7 +11,7 @@ export type Trip = {
   usedAt: number;
   offline?: { zoom: number; urls: string[] };
 };
-export type Session = { tripId: string; direction: Direction; progress: number; started: number };
+export type Session = { tripId: string; direction: Direction; progress: number; started: number; manualPoint?: Point };
 export type Entry = {
   id: string; tripId: string; title: string; date: number; rating: number | null; note: string;
 };
@@ -37,7 +37,7 @@ export function routeMetrics(line: Point[]) {
 export function locate(metrics: ReturnType<typeof routeMetrics>, point: Point, previous?: number) {
   const { line, scale, lengths } = metrics;
   const total = lengths[lengths.length - 1];
-  let best = { fraction: 0, distance: Infinity, score: Infinity };
+  let best = { fraction: 0, distance: Infinity, score: Infinity, point: line[0] };
   for (let index = 1; index < line.length; index++) {
     const length = lengths[index] - lengths[index - 1];
     if (!length) continue;
@@ -51,7 +51,10 @@ export function locate(metrics: ReturnType<typeof routeMetrics>, point: Point, p
     const fraction = (lengths[index - 1] + t * length) / total;
     // At crossings, prefer the nearby section of the current route.
     const score = distance + (previous === undefined ? 0 : Math.min(80, Math.abs(fraction - previous) * 160));
-    if (score < best.score) best = { fraction, distance, score };
+    if (score < best.score) best = {
+      fraction, distance, score,
+      point: [a[0] + (line[index][0] - a[0]) * t, a[1] + (line[index][1] - a[1]) * t]
+    };
   }
   return best;
 }
