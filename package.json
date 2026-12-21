@@ -1,0 +1,27 @@
+{
+  "name": "tappa",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "preview": "vite preview",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json"
+  },
+  "devDependencies": {
+    "@opentelemetry/api": "^1",
+    "@sveltejs/adapter-static": "^4.0.1",
+    "@sveltejs/kit": "^3.5.3",
+    "@sveltejs/vite-plugin-svelte": "^7",
+    "@types/node": "^22.20.8",
+    "svelte": "^5.63.0",
+    "svelte-check": "^4.8.1",
+    "typescript": "^6",
+    "vite": "^8"
+  },
+  "dependencies": {
+    "idb": "^8.0.4",
+    "maplibre-gl": "^6.23.0"
+  }
+}
